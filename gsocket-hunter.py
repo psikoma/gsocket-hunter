@@ -4,9 +4,11 @@ gsocket-hunter.py - Detect GSocket (gs-netcat) backdoor persistence on Linux hos
 
 Modes:
   Local scan (default)      python3 gsocket-hunter.py
-  Offline evidence tree    python3 gsocket-hunter.py --root /mnt/evidence
-  Remote key-file probe    python3 gsocket-hunter.py --url https://target
-                           python3 gsocket-hunter.py --remote urls.txt
+  Offline evidence tree     python3 gsocket-hunter.py --root /mnt/evidence
+  Remote key-file probe     python3 gsocket-hunter.py --url https://target
+                            python3 gsocket-hunter.py --remote urls.txt
+  Report to cloud           python3 gsocket-hunter.py --report https://cloud.example \
+                              --api-key gh_live_...   (or GSH_API_KEY env var)
 
 Scoring model adapted from Egnworks' public detection engineering proposal
 (50 = investigate, 80 = probable unauthorized GSocket access).
@@ -15,9 +17,10 @@ Safety rules baked in:
   - Never reads or prints values of GS_* environment variables (names only).
   - Never attempts to use or validate a recovered shared secret against GSRN.
   - Never executes or modifies anything; read-only evidence collection.
+  - Report payloads carry paths, hashes and metadata only — never file contents.
 
 Exit codes: 0 = no significant findings, 1 = investigate, 2 = probable backdoor,
-            3 = remote confirmed exposure.
+            3 = remote confirmed exposure, 4 = report submission failed.
 """
 
 import argparse
@@ -29,11 +32,14 @@ import re
 import socket
 import subprocess
 import sys
+import time
 import urllib.request
 import urllib.error
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 RELAY_DOMAINS = ["gs.thc.org", "gsocket.io", "gsocket.ai", "gsgg.b-cdn.net"]
 
@@ -368,6 +374,116 @@ def scan_remote(targets: list[str], threads: int = 10) -> list[dict]:
     return results
 
 
+# ── Agent report mode (gsocket-hunter-cloud) ───────────────
+
+def machine_fingerprint(root: Path, hostname: str) -> str:
+    """Stable host identity: sha256(machine-id) when available, else sha256(hostname).
+    Offline trees fall back to hashing the evidence root path so repeat scans
+    of the same tree map to the same host record."""
+    for rel in ["/etc/machine-id", "/var/lib/dbus/machine-id"]:
+        p = root / rel.lstrip("/")
+        if p.is_file():
+            mid = read_text(p, 4096).strip()
+            if mid:
+                return hashlib.sha256(mid.encode()).hexdigest()
+    basis = f"root:{root.resolve()}" if root != Path("/") else f"hostname:{hostname}"
+    return hashlib.sha256(basis.encode()).hexdigest()
+
+
+def map_verdict(verdict: str) -> str:
+    if verdict.startswith("PROBABLE"):
+        return "PROBABLE"
+    if verdict.startswith("INVESTIGATE"):
+        return "INVESTIGATE"
+    if verdict.startswith("WEAK"):
+        return "WEAK"
+    return "CLEAN"
+
+
+def utc_now_iso() -> str:
+    # Z suffix: matches zod's z.string().datetime() (offsets not accepted by default)
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def _clean(d: dict) -> dict:
+    return {k: v for k, v in d.items() if v is not None}
+
+
+def build_report_payload(findings: dict, root: Path) -> dict:
+    """Map internal scan findings to the @gsh/shared reportPayloadSchema contract.
+    Paths, hashes and metadata only — never file contents, never GS_* values."""
+    live = root == Path("/")
+    hostname = socket.gethostname() if live else (root.resolve().name or "offline-host")
+
+    return {
+        "clientReportId": str(uuid.uuid4()),
+        "agentVersion": VERSION,
+        "mode": "live-host" if live else "offline-tree",
+        "hostname": hostname,
+        "machineFingerprint": machine_fingerprint(root, hostname),
+        "agentScore": findings["score"],
+        "agentVerdict": map_verdict(findings["verdict"]),
+        "scannedAt": utc_now_iso(),
+        "files": [
+            _clean({
+                "path": f["path"],
+                "note": f.get("note"),
+                "sha256": f.get("sha256"),
+                "size": f.get("size"),
+                "isElf": f.get("is_elf"),
+                "gsocketStrings": f.get("gsocket_strings"),
+            })
+            for f in findings["files"]
+        ],
+        "persistence": [
+            _clean({"surface": p["surface"], "path": p["path"], "markers": p.get("markers")})
+            for p in findings["persistence"]
+        ],
+        "processes": [
+            _clean({
+                "pid": p["pid"],
+                "argv0": p["argv0"],
+                "exe": p["exe"],
+                "kernelStyleArgv0": p.get("kernel_style_argv0"),
+                "deletedOrMemfd": p.get("deleted_or_memfd"),
+                "gsEnvNames": p.get("gs_env_names"),
+            })
+            for p in findings["processes"]
+        ],
+        "network": [
+            _clean({"peer": n["peer"], "note": n.get("note")})
+            for n in findings["network"]
+        ],
+        "reasons": findings["reasons"],
+    }
+
+
+def submit_report(payload: dict, endpoint: str, api_key: str, max_attempts: int = 3) -> dict:
+    """POST the report. Retries reuse the SAME clientReportId so the server's
+    idempotency table absorbs duplicate submissions. 4xx (except 408/429) is
+    a contract failure — fatal, no retry."""
+    url = endpoint.rstrip("/") + "/v1/reports"
+    body = json.dumps(payload).encode()
+    last_err = None
+    for attempt in range(max_attempts):
+        req = urllib.request.Request(url, data=body, method="POST", headers={
+            "content-type": "application/json",
+            "x-api-key": api_key,
+        })
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                return {"status": resp.status, "body": json.loads(resp.read() or b"{}")}
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode("utf-8", "replace")[:500]
+            if 400 <= e.code < 500 and e.code not in (408, 429):
+                return {"status": e.code, "error": detail, "fatal": True}
+            last_err = f"HTTP {e.code}: {detail}"
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            last_err = str(e)
+        time.sleep(2 ** attempt)
+    return {"status": 0, "error": last_err, "fatal": False}
+
+
 # ── Orchestration ──────────────────────────────────────────
 
 def local_scan(root: Path) -> dict:
@@ -408,6 +524,8 @@ def main() -> int:
     ap.add_argument("--root", type=Path, default=Path("/"), help="scan an offline/evidence tree instead of the live host")
     ap.add_argument("--url", help="probe a single URL for web-exposed GSocket key files")
     ap.add_argument("--remote", type=Path, help="file with one base URL per line to probe")
+    ap.add_argument("--report", metavar="URL", help="submit scan results to a gsocket-hunter-cloud instance (e.g. https://cloud.example)")
+    ap.add_argument("--api-key", default=os.environ.get("GSH_API_KEY"), help="API key for --report (or set GSH_API_KEY)")
     ap.add_argument("--json", type=Path, help="write full findings as JSON")
     args = ap.parse_args()
 
@@ -440,11 +558,25 @@ def main() -> int:
         print(f"  ! {c}")
     if args.json:
         args.json.write_text(json.dumps(findings, indent=2))
+
+    scan_exit = 0
     if findings["score"] >= 80:
-        return 2
-    if findings["score"] >= 50:
-        return 1
-    return 0
+        scan_exit = 2
+    elif findings["score"] >= 50:
+        scan_exit = 1
+
+    if args.report:
+        if not args.api_key:
+            print("error: --api-key or GSH_API_KEY is required with --report", file=sys.stderr)
+            return 4
+        payload = build_report_payload(findings, args.root)
+        result = submit_report(payload, args.report, args.api_key)
+        if result.get("fatal") or result.get("status") not in (200, 202):
+            print(f"report submission failed: {result.get('error') or result.get('status')}", file=sys.stderr)
+            return 4
+        print(f"report submitted: {payload['clientReportId']} -> HTTP {result['status']}")
+
+    return scan_exit
 
 
 if __name__ == "__main__":
