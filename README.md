@@ -105,7 +105,7 @@ Detection modules in `v2.0.0` operationalize techniques from the following secur
 
 ## Author
 
-psikoma ([psk@psikoma.dev](mailto:psk@psikoma.dev)) · [github.com/psikoma](https://github.com/psikoma)
+psikoma ([psk@psikoma.dev](mailto:psk@psikoma.dev)) · [https://psikoma.dev](https://psikoma.dev)
 
 ## License
 
