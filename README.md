@@ -103,6 +103,10 @@ Detection modules in `v2.0.0` operationalize techniques from the following secur
 - Broader Linux backdoor family coverage (BPFDoor, Symbiote, Sliver, Chisel)
 - Container network-namespace (`/proc/<pid>/net/tcp{,6}`) socket inspection
 
+## Author
+
+psikoma ([psk@psikoma.dev](mailto:psk@psikoma.dev)) · [github.com/psikoma](https://github.com/psikoma)
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
